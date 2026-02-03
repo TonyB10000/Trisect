@@ -1,0 +1,939 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { RotateCw, RotateCcw, FlipHorizontal, Play, Settings, RefreshCw, Trophy, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Check, Users, User, Hash, SplitSquareHorizontal, Layers, AlertTriangle, BookOpen, Gift, Facebook, X } from 'lucide-react';
+
+// --- Constants & Config ---
+
+const BOARD_SIZE = 9;
+
+const SCORES = {
+  PLACEMENT: 50,
+  WIN_STRAIGHT: 2500,
+  WIN_IDENTICAL: 25000
+};
+
+// Map for Number colors
+const NUMBER_COLORS = {
+  1: 'bg-red-500', 2: 'bg-orange-500', 3: 'bg-amber-500',
+  4: 'bg-green-500', 5: 'bg-teal-500', 6: 'bg-cyan-500',
+  7: 'bg-blue-500', 8: 'bg-indigo-500', 9: 'bg-purple-500'
+};
+
+// --- Helper Functions ---
+
+const generateTrisection = (type) => {
+  const getNeighbors = (idx) => {
+    const r = Math.floor(idx / 3);
+    const c = idx % 3;
+    const neighbors = [];
+    
+    // Orthogonal
+    if (r > 0) neighbors.push(idx - 3); // Up
+    if (r < 2) neighbors.push(idx + 3); // Down
+    if (c > 0) neighbors.push(idx - 1); // Left
+    if (c < 2) neighbors.push(idx + 1); // Right
+    
+    // Diagonal
+    if (r > 0 && c > 0) neighbors.push(idx - 4); // Top-Left
+    if (r > 0 && c < 2) neighbors.push(idx - 2); // Top-Right
+    if (r < 2 && c > 0) neighbors.push(idx + 2); // Bottom-Left
+    if (r < 2 && c < 2) neighbors.push(idx + 4); // Bottom-Right
+
+    return neighbors;
+  };
+
+  let current = Math.floor(Math.random() * 9);
+  const selected = [current];
+  
+  while (selected.length < 3) {
+    let potentialNeighbors = [];
+    selected.forEach(s => {
+      const ns = getNeighbors(s);
+      ns.forEach(n => {
+        if (!selected.includes(n)) potentialNeighbors.push(n);
+      });
+    });
+    
+    if (potentialNeighbors.length === 0) break;
+
+    const next = potentialNeighbors[Math.floor(Math.random() * potentialNeighbors.length)];
+    selected.push(next);
+  }
+
+  const rawCoords = selected.map(idx => ({
+    r: Math.floor(idx / 3),
+    c: idx % 3,
+    originalValue: idx + 1
+  }));
+
+  const cells = rawCoords.map(coord => {
+    let content;
+    if (type === 'XO') {
+      content = Math.random() > 0.5 ? 'X' : 'O';
+    } else {
+      content = coord.originalValue; // 1-9
+    }
+    return { ...coord, content };
+  });
+
+  return cells;
+};
+
+const normalizePiece = (cells) => {
+  const minR = Math.min(...cells.map(c => c.r));
+  const minC = Math.min(...cells.map(c => c.c));
+  return cells.map(c => ({ ...c, r: c.r - minR, c: c.c - minC }));
+};
+
+// --- Move Validation Helpers ---
+
+const rotatePieceHelper = (piece, times) => {
+  let p = [...piece];
+  for (let t = 0; t < times; t++) {
+    const maxR = Math.max(...p.map(c => c.r));
+    const maxC = Math.max(...p.map(c => c.c));
+    const centerR = maxR / 2;
+    const centerC = maxC / 2;
+    
+    p = p.map(cell => {
+      const r = cell.r - centerR;
+      const c = cell.c - centerC;
+      return {
+        ...cell,
+        r: Math.round(c + centerR),
+        c: Math.round(-r + centerC)
+      };
+    });
+    p = normalizePiece(p);
+  }
+  return p;
+};
+
+const flipPieceHelper = (piece) => {
+  const maxC = Math.max(...piece.map(c => c.c));
+  const flipped = piece.map(c => ({ ...c, c: maxC - c.c }));
+  return normalizePiece(flipped);
+};
+
+const getAllVariations = (piece) => {
+  const variations = [];
+  // 4 Rotations
+  let current = piece;
+  for(let i=0; i<4; i++) {
+    variations.push(current);
+    current = rotatePieceHelper(current, 1);
+  }
+  // Flip then 4 Rotations
+  let flipped = flipPieceHelper(piece);
+  for(let i=0; i<4; i++) {
+    variations.push(flipped);
+    flipped = rotatePieceHelper(flipped, 1);
+  }
+  return variations;
+};
+
+const App = () => {
+  // --- Game Config State ---
+  const [modeContent, setModeContent] = useState('NUMBERS'); 
+  const [modePlacement, setModePlacement] = useState('VACANT'); 
+  const [numPlayers, setNumPlayers] = useState(1);
+  const [modeBoard, setModeBoard] = useState('SHARED'); 
+  const [totalRounds, setTotalRounds] = useState(3);
+  const [showRules, setShowRules] = useState(false);
+
+  // --- Match State ---
+  const [currentRound, setCurrentRound] = useState(1);
+  const [playerScores, setPlayerScores] = useState([0, 0]); 
+  const [activePlayer, setActivePlayer] = useState(0); 
+  const [matchWinner, setMatchWinner] = useState(null);
+
+  // --- Round State ---
+  const [gameState, setGameState] = useState('MENU'); 
+  const [board, setBoard] = useState([]);
+  const [currentPiece, setCurrentPiece] = useState([]);
+  const [tentativePos, setTentativePos] = useState(null); 
+  const [winType, setWinType] = useState(null); // 'STRAIGHT', 'IDENTICAL', 'NONE', 'GRIDLOCKED'
+  const [roundWinner, setRoundWinner] = useState(null); // For Shared Board
+  
+  const [manipulations, setManipulations] = useState(0);
+  const [roundResults, setRoundResults] = useState({ p1: null, p2: null });
+
+  // --- Validation Logic ---
+  
+  // Check if ANY move is possible for the current piece
+  const checkAnyMovePossible = useCallback((pieceToTest, currentBoard) => {
+    if (modePlacement === 'STACKING') return true; 
+
+    const variations = getAllVariations(pieceToTest);
+    
+    for (let v of variations) {
+       for (let r = 0; r < BOARD_SIZE; r++) {
+         for (let c = 0; c < BOARD_SIZE; c++) {
+           let possible = true;
+           for (let cell of v) {
+              const targetR = r + cell.r;
+              const targetC = c + cell.c;
+              if (targetR < 0 || targetR >= BOARD_SIZE || targetC < 0 || targetC >= BOARD_SIZE) {
+                possible = false;
+                break;
+              }
+              if (currentBoard[targetR][targetC] !== null) {
+                possible = false;
+                break;
+              }
+           }
+           if (possible) return true;
+         }
+       }
+    }
+    return false;
+  }, [modePlacement]);
+
+  // Effect to validate moves on new piece spawn
+  useEffect(() => {
+    if (gameState === 'PLAYING' && currentPiece.length > 0) {
+      const possible = checkAnyMovePossible(currentPiece, board);
+      if (!possible) {
+        handleGridlock();
+      }
+    }
+  }, [currentPiece, gameState]); 
+
+  const handleGridlock = () => {
+    // 1. Shared Board: Active player LOSES round immediately
+    if (modeBoard === 'SHARED' && numPlayers === 2) {
+       const winner = activePlayer === 0 ? 1 : 0;
+       setWinType('GRIDLOCKED');
+       setRoundWinner(winner);
+       setGameState('ROUND_OVER');
+       
+       const newResults = { ...roundResults };
+       newResults.p1 = { winType: activePlayer === 0 ? 'GRIDLOCKED' : 'WIN', points: 0 }; 
+       newResults.p2 = { winType: activePlayer === 1 ? 'GRIDLOCKED' : 'WIN', points: 0 };
+       setRoundResults(newResults);
+    } 
+    // 2. Solo or Split: Active player's run ends
+    else {
+       handleBoardFinish('GRIDLOCKED');
+    }
+  };
+
+
+  // --- Game Loop / Initialization ---
+
+  const initBoard = () => Array(BOARD_SIZE).fill(null).map(() => Array(BOARD_SIZE).fill(null));
+
+  const startMatch = () => {
+    setPlayerScores([0, 0]);
+    setCurrentRound(1);
+    setMatchWinner(null);
+    setRoundResults({ p1: null, p2: null });
+    setActivePlayer(0);
+    startRound(1, 0); 
+  };
+
+  const startRound = (roundNum, playerIdx) => {
+    setBoard(initBoard());
+    setManipulations(0);
+    setTentativePos(null);
+    setWinType(null);
+    setRoundWinner(null);
+    setActivePlayer(playerIdx);
+    setGameState('PLAYING');
+    spawnPiece();
+  };
+
+  const handleBoardFinish = (resultType) => {
+    let roundPoints = 0;
+    if (resultType === 'IDENTICAL') roundPoints = SCORES.WIN_IDENTICAL * currentRound;
+    if (resultType === 'STRAIGHT') roundPoints = SCORES.WIN_STRAIGHT * currentRound;
+
+    const newScores = [...playerScores];
+    newScores[activePlayer] += roundPoints;
+    setPlayerScores(newScores);
+
+    const newResults = { ...roundResults };
+    const pKey = activePlayer === 0 ? 'p1' : 'p2';
+    newResults[pKey] = { winType: resultType, points: roundPoints }; 
+    setRoundResults(newResults);
+
+    if (modeBoard === 'SPLIT' && activePlayer === 0 && numPlayers === 2) {
+        setGameState('SWAP_PLAYERS');
+    } else {
+        setRoundWinner(resultType === 'GRIDLOCKED' ? null : activePlayer); 
+        setGameState('ROUND_OVER');
+    }
+  };
+
+  const startPlayer2SplitTurn = () => {
+    startRound(currentRound, 1);
+  };
+
+  const nextRound = () => {
+    if (currentRound < totalRounds) {
+      setCurrentRound(prev => prev + 1);
+      setRoundResults({ p1: null, p2: null });
+      startRound(currentRound + 1, 0); 
+    } else {
+      finishMatch();
+    }
+  };
+
+  const finishMatch = () => {
+    const p1 = playerScores[0];
+    const p2 = playerScores[1];
+    let winner = null;
+    if (p1 > p2) winner = 0;
+    else if (p2 > p1) winner = 1;
+    
+    setMatchWinner(winner);
+    setGameState('MATCH_OVER');
+  };
+
+  const spawnPiece = () => {
+    const newPiece = generateTrisection(modeContent);
+    const normalized = normalizePiece(newPiece);
+    setCurrentPiece(normalized);
+    setTentativePos(null);
+    setManipulations(0);
+  };
+
+  // --- Logic ---
+
+  const checkWin = (currentBoard) => {
+    const checkLine = (arr) => {
+      if (arr.some(cell => cell === null)) return null;
+      
+      const firstVal = arr[0].content;
+      const allSame = arr.every(cell => cell.content === firstVal);
+      if (allSame) return 'IDENTICAL';
+
+      if (modeContent === 'NUMBERS') {
+        const values = arr.map(c => c.content);
+        const isForward = values.every((val, i) => val === i + 1);
+        const isReverse = values.every((val, i) => val === 9 - i);
+        if (isForward || isReverse) return 'STRAIGHT';
+      }
+      return null;
+    };
+
+    for (let r = 0; r < BOARD_SIZE; r++) {
+      const type = checkLine(currentBoard[r]);
+      if (type) return type;
+    }
+    for (let c = 0; c < BOARD_SIZE; c++) {
+      const col = [];
+      for (let r = 0; r < BOARD_SIZE; r++) col.push(currentBoard[r][c]);
+      const type = checkLine(col);
+      if (type) return type;
+    }
+    const d1 = [], d2 = [];
+    for (let i = 0; i < BOARD_SIZE; i++) {
+      d1.push(currentBoard[i][i]);
+      d2.push(currentBoard[i][BOARD_SIZE - 1 - i]);
+    }
+    let type = checkLine(d1);
+    if (type) return type;
+    type = checkLine(d2);
+    if (type) return type;
+
+    return null;
+  };
+
+  const isBoardFull = (currentBoard) => {
+    return currentBoard.every(row => row.every(cell => cell !== null));
+  };
+
+  const canPlaceAt = (r, c, piece = currentPiece) => {
+    for (let cell of piece) {
+      const targetR = r + cell.r;
+      const targetC = c + cell.c;
+
+      if (targetR < 0 || targetR >= BOARD_SIZE || targetC < 0 || targetC >= BOARD_SIZE) {
+        return false;
+      }
+      if (modePlacement === 'VACANT') {
+        if (board[targetR][targetC] !== null) return false;
+      }
+    }
+    return true;
+  };
+
+  // --- Interaction ---
+
+  const handleBoardClick = (r, c) => {
+    if (gameState !== 'PLAYING') return;
+    if (canPlaceAt(r, c)) {
+      setTentativePos({ r, c });
+    }
+  };
+
+  const nudgeTentative = (dr, dc) => {
+    if (!tentativePos) return;
+    const newR = tentativePos.r + dr;
+    const newC = tentativePos.c + dc;
+    if (canPlaceAt(newR, newC)) {
+      setTentativePos({ r: newR, c: newC });
+    }
+  };
+
+  const confirmPlacement = () => {
+    if (!tentativePos) return;
+    
+    const newBoard = board.map(row => [...row]);
+    currentPiece.forEach(cell => {
+      newBoard[tentativePos.r + cell.r][tentativePos.c + cell.c] = { content: cell.content, type: modeContent };
+    });
+
+    setBoard(newBoard);
+    
+    const placementPoints = SCORES.PLACEMENT * currentRound;
+    const newScores = [...playerScores];
+    newScores[activePlayer] += placementPoints;
+    setPlayerScores(newScores);
+
+    const resultWinType = checkWin(newBoard);
+    
+    if (resultWinType || isBoardFull(newBoard)) {
+        handleBoardFinish(resultWinType || 'NONE'); 
+    } else {
+        if (numPlayers === 2 && modeBoard === 'SHARED') {
+            setActivePlayer(prev => prev === 0 ? 1 : 0);
+        }
+        spawnPiece();
+    }
+  };
+
+  // --- Manipulation ---
+
+  const rotatePiece = (dir) => {
+    if (gameState !== 'PLAYING') return;
+    const maxR = Math.max(...currentPiece.map(p => p.r));
+    const maxC = Math.max(...currentPiece.map(p => p.c));
+    const centerR = maxR / 2;
+    const centerC = maxC / 2;
+
+    const rotated = currentPiece.map(p => {
+      const r = p.r - centerR;
+      const c = p.c - centerC;
+      let newR, newC;
+      if (dir === 'CW') { newR = c; newC = -r; } 
+      else { newR = -c; newC = r; }
+      return {
+        ...p,
+        r: Math.round(newR + centerR),
+        c: Math.round(newC + centerC)
+      };
+    });
+    const normalized = normalizePiece(rotated);
+
+    if (tentativePos) {
+      if (canPlaceAt(tentativePos.r, tentativePos.c, normalized)) {
+        setCurrentPiece(normalized);
+        setManipulations(prev => prev + 1);
+      }
+    } else {
+      setCurrentPiece(normalized);
+      setManipulations(prev => prev + 1);
+    }
+  };
+
+  const flipPiece = () => {
+    if (gameState !== 'PLAYING') return;
+    const maxC = Math.max(...currentPiece.map(p => p.c));
+    const flipped = currentPiece.map(p => ({ ...p, c: maxC - p.c }));
+    const normalized = normalizePiece(flipped);
+
+    if (tentativePos) {
+       if (canPlaceAt(tentativePos.r, tentativePos.c, normalized)) {
+         setCurrentPiece(normalized);
+         setManipulations(prev => prev + 1);
+       }
+    } else {
+      setCurrentPiece(normalized);
+      setManipulations(prev => prev + 1);
+    }
+  };
+
+  // Keyboard controls
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (gameState !== 'PLAYING') return;
+
+      if (tentativePos) {
+        if (e.key === 'ArrowRight') nudgeTentative(0, 1);
+        if (e.key === 'ArrowLeft') nudgeTentative(0, -1);
+        if (e.key === 'ArrowUp') nudgeTentative(-1, 0);
+        if (e.key === 'ArrowDown') nudgeTentative(1, 0);
+        if (e.key === 'Enter' || e.key === ' ') confirmPlacement();
+        if (e.key === 'Escape') setTentativePos(null);
+      } else {
+        if (e.key === 'ArrowRight' || e.key === 'd') rotatePiece('CW');
+        if (e.key === 'ArrowLeft' || e.key === 'a') rotatePiece('CCW');
+        if (e.key === 'ArrowUp' || e.key === 'w') flipPiece();
+        if (e.key === 'ArrowDown' || e.key === 's') flipPiece();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [gameState, currentPiece, tentativePos, activePlayer]);
+
+  // --- Render Helpers ---
+
+  const renderCellContent = (cell, isPreview = false) => {
+    if (!cell) return null;
+    const isXO = cell.type === 'XO' || (typeof cell.content === 'string');
+    
+    if (isXO) {
+      return (
+        <span className={`${isPreview ? 'text-xl' : 'text-2xl'} font-bold ${cell.content === 'X' ? 'text-rose-500' : 'text-cyan-400'}`}>
+          {cell.content}
+        </span>
+      );
+    } else {
+      return (
+        <div className={`w-full h-full flex items-center justify-center font-bold text-white ${NUMBER_COLORS[cell.content] || 'bg-gray-500'}`}>
+          {cell.content}
+        </div>
+      );
+    }
+  };
+
+  const renderBoard = () => {
+    const grid = [];
+    let tentativeCells = [];
+    if (tentativePos) {
+      tentativeCells = currentPiece.map(p => ({
+        r: tentativePos.r + p.r,
+        c: tentativePos.c + p.c,
+        content: p.content
+      }));
+    }
+
+    for (let r = 0; r < BOARD_SIZE; r++) {
+      for (let c = 0; c < BOARD_SIZE; c++) {
+        const cellData = board[r][c];
+        const isTentative = tentativeCells.find(g => g.r === r && g.c === c);
+        
+        let baseClass = "w-10 h-10 flex items-center justify-center cursor-pointer transition-colors duration-75 relative";
+        
+        if (isTentative) {
+             baseClass += " bg-slate-800 z-10 border-2 border-dashed border-yellow-400"; 
+        } else {
+             baseClass += " border border-slate-700 bg-slate-800";
+        }
+
+        grid.push(
+          <div 
+            key={`${r}-${c}`} 
+            className={baseClass}
+            onClick={() => handleBoardClick(r, c)}
+          >
+            {cellData && !isTentative && renderCellContent(cellData)}
+            {isTentative && (
+               <div className="w-full h-full opacity-90">
+                 {renderCellContent({content: isTentative.content, type: modeContent})}
+               </div>
+            )}
+          </div>
+        );
+      }
+    }
+    return grid;
+  };
+
+  const renderPreview = () => {
+    const grid = [];
+    for(let i=0; i<3; i++) {
+        for(let j=0; j<3; j++) {
+            const piecePart = currentPiece.find(p => p.r === i && p.c === j);
+            grid.push(
+                <div key={`prev-${i}-${j}`} className="w-12 h-12 border border-slate-700 bg-slate-800 flex items-center justify-center">
+                    {piecePart && renderCellContent({...piecePart, type: modeContent}, true)}
+                </div>
+            )
+        }
+    }
+    return grid;
+  };
+
+  // --- Screens ---
+
+  if (gameState === 'MENU') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center font-sans p-4 relative">
+        <h1 className="text-6xl font-black mb-2 tracking-tighter text-transparent bg-clip-text bg-gradient-to-r from-cyan-400 to-blue-600">
+          TRISECT
+        </h1>
+        <p className="mb-8 text-slate-400">Match Battle Arena</p>
+        
+        <div className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-md space-y-5">
+          
+          {/* Players */}
+          <div>
+            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wide">Players</label>
+            <div className="flex bg-slate-800 rounded-lg p-1">
+              <button onClick={() => setNumPlayers(1)} className={`flex-1 py-2 rounded-md font-bold transition-all flex items-center justify-center gap-2 ${numPlayers === 1 ? 'bg-slate-600 text-white shadow-lg' : 'text-slate-400 hover:text-white'}`}>
+                <User size={16} /> Solo
+              </button>
+              <button onClick={() => setNumPlayers(2)} className={`flex-1 py-2 rounded-md font-bold transition-all flex items-center justify-center gap-2 ${numPlayers === 2 ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-white'}`}>
+                <Users size={16} /> 2 Player
+              </button>
+            </div>
+          </div>
+
+          {/* 2P Board Mode (Conditional) */}
+          {numPlayers === 2 && (
+             <div className="animate-in fade-in slide-in-from-top-2">
+                <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wide">Board Mode</label>
+                <div className="flex bg-slate-800 rounded-lg p-1">
+                <button onClick={() => setModeBoard('SHARED')} className={`flex-1 py-2 rounded-md font-bold transition-all flex items-center justify-center gap-2 text-xs ${modeBoard === 'SHARED' ? 'bg-slate-600 text-white shadow-lg' : 'text-slate-400 hover:text-white'}`}>
+                    <Layers size={14} /> Shared Board
+                </button>
+                <button onClick={() => setModeBoard('SPLIT')} className={`flex-1 py-2 rounded-md font-bold transition-all flex items-center justify-center gap-2 text-xs ${modeBoard === 'SPLIT' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-white'}`}>
+                    <SplitSquareHorizontal size={14} /> Split Boards
+                </button>
+                </div>
+             </div>
+          )}
+
+          {/* Rounds */}
+          <div>
+             <div className="flex justify-between items-end mb-2">
+                <label className="text-xs font-bold text-slate-500 uppercase tracking-wide">Match Length</label>
+                <span className="text-sm font-bold text-cyan-400">{totalRounds} Rounds</span>
+             </div>
+             <input 
+                type="range" 
+                min="1" 
+                max="10" 
+                value={totalRounds} 
+                onChange={(e) => setTotalRounds(parseInt(e.target.value))}
+                className="w-full h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-cyan-500"
+             />
+          </div>
+
+          {/* Content & Placement */}
+          <div className="grid grid-cols-2 gap-4">
+             <div>
+                <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wide">Pieces</label>
+                <div className="flex bg-slate-800 rounded-lg p-1">
+                    <button onClick={() => setModeContent('NUMBERS')} className={`w-full py-2 rounded-md font-bold text-xs ${modeContent === 'NUMBERS' ? 'bg-blue-600 text-white' : 'text-slate-400'}`}>1-9</button>
+                    <button onClick={() => setModeContent('XO')} className={`w-full py-2 rounded-md font-bold text-xs ${modeContent === 'XO' ? 'bg-rose-600 text-white' : 'text-slate-400'}`}>XO</button>
+                </div>
+             </div>
+             <div>
+                <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wide">Rules</label>
+                <div className="flex bg-slate-800 rounded-lg p-1">
+                    <button onClick={() => setModePlacement('VACANT')} className={`w-full py-2 rounded-md font-bold text-xs ${modePlacement === 'VACANT' ? 'bg-emerald-600 text-white' : 'text-slate-400'}`}>Vacant</button>
+                    <button onClick={() => setModePlacement('STACKING')} className={`w-full py-2 rounded-md font-bold text-xs ${modePlacement === 'STACKING' ? 'bg-purple-600 text-white' : 'text-slate-400'}`}>Stack</button>
+                </div>
+             </div>
+          </div>
+
+          <button onClick={startMatch} className="w-full py-4 mt-2 bg-gradient-to-r from-blue-500 to-cyan-500 hover:from-blue-400 hover:to-cyan-400 text-white font-black text-xl rounded-xl shadow-lg transform transition-transform hover:scale-105 flex items-center justify-center gap-2">
+            <Play size={24} /> BEGIN MATCH
+          </button>
+          
+          {/* Rules and Support Buttons */}
+          <div className="flex gap-4 pt-2">
+             <button 
+                onClick={() => setShowRules(true)}
+                className="flex-1 py-3 bg-slate-800 text-slate-300 font-bold rounded-lg hover:bg-slate-700 flex items-center justify-center gap-2 transition-colors border border-slate-700"
+             >
+                <BookOpen size={18} /> Rules
+             </button>
+             <a 
+                href="https://buy.stripe.com/dRm9AN8IgcrieVbbOT9EI00" 
+                target="_blank" 
+                rel="noreferrer"
+                className="flex-1 py-3 bg-gradient-to-r from-pink-500 to-rose-500 text-white font-bold rounded-lg hover:from-pink-400 hover:to-rose-400 flex items-center justify-center gap-2 transition-all shadow-lg"
+             >
+                <Gift size={18} /> Support
+             </a>
+          </div>
+        </div>
+
+        {/* Rules Modal */}
+        {showRules && (
+            <div className="absolute inset-0 bg-slate-950/95 backdrop-blur-sm z-50 flex flex-col items-center justify-center p-6 text-center animate-in fade-in duration-200">
+                <div className="bg-slate-900 border border-slate-700 p-8 rounded-2xl max-w-lg shadow-2xl relative">
+                    <button onClick={() => setShowRules(false)} className="absolute top-4 right-4 text-slate-500 hover:text-white"><X /></button>
+                    <h2 className="text-3xl font-black text-white mb-6">HOW TO PLAY</h2>
+                    
+                    <div className="space-y-6 text-left text-slate-300 text-sm">
+                        <div>
+                            <h3 className="text-cyan-400 font-bold uppercase mb-1">Objective</h3>
+                            <p>Place 3-block pieces ("Trisections") onto the 9x9 grid. Win by creating a full line (row, column, diagonal) of identical items or a sequential straight (1-9).</p>
+                        </div>
+                        <div>
+                            <h3 className="text-cyan-400 font-bold uppercase mb-1">Controls</h3>
+                            <p>Use on-screen buttons or Keyboard Arrows to move/nudge. Press Space/Enter or click "SET" to confirm placement.</p>
+                        </div>
+                        <div className="grid grid-cols-2 gap-4">
+                            <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                                <span className="text-emerald-400 font-bold block mb-1">VACANT MODE</span>
+                                Can only place pieces on empty squares. If you can't place, you lose the round.
+                            </div>
+                            <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                                <span className="text-purple-400 font-bold block mb-1">STACKING MODE</span>
+                                Can place anywhere. New pieces overwrite old ones.
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <button onClick={() => setShowRules(false)} className="mt-8 px-8 py-3 bg-white text-slate-900 font-black rounded-full hover:scale-105 transition-transform">
+                        GOT IT
+                    </button>
+                </div>
+            </div>
+        )}
+      </div>
+    );
+  }
+
+  // --- Main Game UI ---
+
+  const getPlayerColor = (pIdx) => pIdx === 0 ? 'text-blue-400' : 'text-rose-400';
+  
+  const getContainerBg = () => {
+      if (numPlayers === 1) return 'bg-slate-950';
+      return activePlayer === 0 ? 'bg-blue-950/20' : 'bg-rose-950/20';
+  }
+
+  return (
+    <div className={`min-h-screen text-slate-100 flex flex-col items-center justify-center p-2 font-sans transition-colors duration-1000 ${getContainerBg()}`}>
+      
+      {/* Top Bar: Match Stats */}
+      <div className="w-full max-w-4xl flex items-center justify-between bg-slate-900 p-4 rounded-xl border border-slate-800 mb-4 shadow-lg relative overflow-hidden">
+          
+          <div className={`absolute bottom-0 left-0 h-1 transition-all duration-500 ${activePlayer === 0 ? 'bg-blue-500 w-1/2' : 'bg-rose-500 w-1/2 translate-x-full'}`} />
+
+          <div className={`flex flex-col items-center w-24 p-2 rounded-lg border transition-all ${activePlayer === 0 && gameState === 'PLAYING' ? 'border-blue-500 bg-blue-900/20 scale-105 shadow-blue-500/20 shadow-lg' : 'border-slate-800 opacity-75'}`}>
+              <span className="text-xs font-bold text-blue-400 uppercase">Player 1</span>
+              <span className="text-2xl font-mono font-black">{playerScores[0].toLocaleString()}</span>
+          </div>
+
+          <div className="text-center z-10">
+              <div className="text-xs text-slate-500 font-bold uppercase tracking-widest mb-1">Round {currentRound} of {totalRounds}</div>
+              <div className="inline-block bg-slate-800 px-3 py-1 rounded text-cyan-400 font-mono text-xs font-bold border border-slate-700">
+                  Multiplier: <span className="text-white">x{currentRound}</span>
+              </div>
+          </div>
+
+          {numPlayers === 2 ? (
+            <div className={`flex flex-col items-center w-24 p-2 rounded-lg border transition-all ${activePlayer === 1 && gameState === 'PLAYING' ? 'border-rose-500 bg-rose-900/20 scale-105 shadow-rose-500/20 shadow-lg' : 'border-slate-800 opacity-75'}`}>
+                <span className="text-xs font-bold text-rose-400 uppercase">Player 2</span>
+                <span className="text-2xl font-mono font-black">{playerScores[1].toLocaleString()}</span>
+            </div>
+          ) : (
+            <div className="w-24 text-center text-xs text-slate-600 font-bold">SOLO RUN</div>
+          )}
+      </div>
+
+      <div className="flex flex-col md:flex-row gap-6 items-start">
+        
+        {/* Left: Controls */}
+        <div className="bg-slate-900 p-6 rounded-2xl border border-slate-800 shadow-xl w-full max-w-xs order-2 md:order-1">
+            <div className="flex justify-between items-center mb-4">
+                <h2 className={`text-lg font-bold ${getPlayerColor(activePlayer)}`}>
+                    {numPlayers === 1 ? 'Current Piece' : `Player ${activePlayer + 1}'s Turn`}
+                </h2>
+                <div className="text-xs font-mono text-slate-500">Moves: {manipulations}</div>
+            </div>
+            
+            <div className="grid grid-cols-3 gap-1 mb-6 mx-auto w-fit p-2 bg-slate-950 rounded-lg shadow-inner">
+                {renderPreview()}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+                <button onClick={() => rotatePiece('CCW')} disabled={!!tentativePos} className={`p-3 rounded-lg flex items-center justify-center gap-2 transition-colors ${tentativePos ? 'bg-slate-800/50 text-slate-600' : 'bg-slate-800 hover:bg-slate-700'}`}>
+                <RotateCcw size={18} /> <span className="text-xs font-bold">L</span>
+                </button>
+                <button onClick={() => rotatePiece('CW')} disabled={!!tentativePos} className={`p-3 rounded-lg flex items-center justify-center gap-2 transition-colors ${tentativePos ? 'bg-slate-800/50 text-slate-600' : 'bg-slate-800 hover:bg-slate-700'}`}>
+                <RotateCw size={18} /> <span className="text-xs font-bold">R</span>
+                </button>
+                <button onClick={flipPiece} disabled={!!tentativePos} className={`col-span-2 p-3 rounded-lg flex items-center justify-center gap-2 transition-colors ${tentativePos ? 'bg-slate-800/50 text-slate-600' : 'bg-slate-800 hover:bg-slate-700'}`}>
+                <FlipHorizontal size={18} /> <span className="text-xs font-bold">FLIP</span>
+                </button>
+            </div>
+            
+            <div className="mt-6 pt-6 border-t border-slate-800">
+                <button onClick={() => setGameState('MENU')} className="w-full flex items-center justify-center gap-2 text-slate-500 hover:text-white transition-colors text-sm">
+                    <Settings size={14} /> Quit Match
+                </button>
+            </div>
+        </div>
+
+        {/* Center: Board */}
+        <div className="relative order-1 md:order-2">
+            <div className={`grid grid-cols-9 gap-[1px] p-1 rounded-sm shadow-2xl transition-colors duration-500 ${activePlayer === 0 ? 'bg-slate-700' : 'bg-rose-900/30'}`}>
+                {renderBoard()}
+            </div>
+
+            {/* POPUP CONTROLS */}
+            {tentativePos && (
+                <div className="absolute -bottom-16 left-1/2 -translate-x-1/2 bg-slate-800 p-2 rounded-xl border border-slate-600 shadow-2xl flex gap-2 animate-in fade-in slide-in-from-bottom-2 z-20">
+                    <div className="grid grid-cols-3 gap-1">
+                        <div />
+                        <button onClick={() => nudgeTentative(-1, 0)} className="w-8 h-8 bg-slate-700 hover:bg-slate-600 rounded flex items-center justify-center"><ArrowUp size={16}/></button>
+                        <div />
+                        <button onClick={() => nudgeTentative(0, -1)} className="w-8 h-8 bg-slate-700 hover:bg-slate-600 rounded flex items-center justify-center"><ArrowLeft size={16}/></button>
+                        <button onClick={() => nudgeTentative(1, 0)} className="w-8 h-8 bg-slate-700 hover:bg-slate-600 rounded flex items-center justify-center"><ArrowDown size={16}/></button>
+                        <button onClick={() => nudgeTentative(0, 1)} className="w-8 h-8 bg-slate-700 hover:bg-slate-600 rounded flex items-center justify-center"><ArrowRight size={16}/></button>
+                    </div>
+                    <div className="w-[1px] bg-slate-600 mx-1"></div>
+                    <button 
+                        onClick={confirmPlacement}
+                        className="w-16 bg-green-600 hover:bg-green-500 text-white font-bold rounded flex flex-col items-center justify-center"
+                    >
+                        <Check size={20} />
+                        <span className="text-[10px] uppercase mt-1">Set</span>
+                    </button>
+                </div>
+            )}
+            
+            {/* OVERLAYS */}
+            
+            {/* 1. SWAP PLAYERS */}
+            {gameState === 'SWAP_PLAYERS' && (
+                <div className="absolute inset-0 bg-slate-950/95 backdrop-blur-md flex flex-col items-center justify-center z-50 rounded-sm p-4 text-center">
+                    <div className="text-xs font-bold text-blue-400 uppercase tracking-widest mb-4">Player 1 Finished</div>
+                    <h2 className="text-3xl font-black text-white mb-6">PASS TO PLAYER 2</h2>
+                    
+                    <div className="bg-slate-900 p-4 rounded-lg mb-8 border border-slate-800">
+                        <div className="text-slate-500 text-xs uppercase font-bold mb-1">Player 1 Result</div>
+                        <div className="text-2xl font-mono text-blue-400 font-bold">
+                             {roundResults.p1?.winType === 'GRIDLOCKED' ? 'GRIDLOCKED' :
+                              roundResults.p1?.winType === 'IDENTICAL' ? 'JACKPOT' : 
+                              roundResults.p1?.winType === 'STRAIGHT' ? 'STRAIGHT' : 'Board Filled'}
+                        </div>
+                        {/* Only show bonus points here to avoid confusion, total score is top bar */}
+                        <div className="text-sm text-slate-400 mt-2">
+                            Bonus: +{roundResults.p1?.points.toLocaleString()} pts
+                        </div>
+                    </div>
+
+                    <button onClick={startPlayer2SplitTurn} className="px-8 py-3 bg-rose-600 text-white font-black rounded-full hover:scale-105 transition-transform shadow-lg shadow-rose-600/20">
+                        READY PLAYER 2
+                    </button>
+                </div>
+            )}
+
+            {/* 2. ROUND OVER & MATCH OVER */}
+            {(gameState === 'ROUND_OVER' || gameState === 'MATCH_OVER') && (
+                <div className="absolute inset-0 bg-slate-950/95 backdrop-blur-md flex flex-col items-center justify-center z-50 rounded-sm p-4 text-center">
+                    
+                    {gameState === 'ROUND_OVER' ? (
+                        <>
+                            <div className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-4">Round {currentRound} Complete</div>
+                            
+                            {modeBoard === 'SPLIT' ? (
+                                <div className="flex gap-4 mb-8">
+                                    <div className="bg-slate-900/50 p-4 rounded border border-blue-900/50">
+                                        <div className="text-blue-400 font-bold text-xs uppercase">Player 1</div>
+                                        <div className="text-xs font-mono text-slate-400 mb-1">{roundResults.p1?.winType}</div>
+                                        <div className="text-xl font-mono">+{roundResults.p1?.points} pts</div>
+                                    </div>
+                                    <div className="bg-slate-900/50 p-4 rounded border border-rose-900/50">
+                                        <div className="text-rose-400 font-bold text-xs uppercase">Player 2</div>
+                                        <div className="text-xs font-mono text-slate-400 mb-1">{roundResults.p2?.winType}</div>
+                                        <div className="text-xl font-mono">+{roundResults.p2?.points} pts</div>
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className="mb-6">
+                                    {winType === 'GRIDLOCKED' ? (
+                                        <>
+                                            <AlertTriangle className="w-12 h-12 text-orange-500 mx-auto mb-2" />
+                                            <div className="text-2xl font-black text-white">GRIDLOCKED!</div>
+                                            <div className="text-slate-400 text-sm mt-1">
+                                                {numPlayers === 1 ? 'No moves possible.' : `Player ${(roundWinner === 0 ? 2 : 1)} got stuck.`}
+                                            </div>
+                                            {numPlayers === 2 && (
+                                                <div className={`mt-2 font-bold ${roundWinner === 0 ? 'text-blue-400' : 'text-rose-400'}`}>
+                                                    PLAYER {roundWinner + 1} WINS ROUND
+                                                </div>
+                                            )}
+                                        </>
+                                    ) : (
+                                        <>
+                                            <div className="text-lg font-bold text-yellow-400 mb-2">
+                                                {winType === 'IDENTICAL' ? 'JACKPOT!' : winType === 'STRAIGHT' ? 'STRAIGHT!' : 'ROUND FINISHED'}
+                                            </div>
+                                            {numPlayers === 2 && (
+                                                <div className={`mt-2 font-bold ${roundWinner === 0 ? 'text-blue-400' : 'text-rose-400'}`}>
+                                                    PLAYER {roundWinner + 1} WINS ROUND
+                                                </div>
+                                            )}
+                                        </>
+                                    )}
+                                </div>
+                            )}
+
+                            <div className="flex gap-4 mb-8">
+                                <a 
+                                    href="https://www.facebook.com/groups/1747360393316932" 
+                                    target="_blank" 
+                                    rel="noreferrer"
+                                    className="px-6 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-full flex items-center gap-2 text-sm transition-colors"
+                                >
+                                    <Facebook size={16} /> Join Community
+                                </a>
+                            </div>
+
+                            {currentRound < totalRounds ? (
+                                <button onClick={nextRound} className="px-8 py-3 bg-white text-slate-950 font-black rounded-full hover:scale-105 transition-transform">
+                                    START ROUND {currentRound + 1}
+                                </button>
+                            ) : (
+                                <button onClick={finishMatch} className="px-8 py-3 bg-gradient-to-r from-yellow-400 to-orange-500 text-slate-900 font-black rounded-full hover:scale-105 transition-transform shadow-lg shadow-orange-500/20">
+                                    SEE MATCH RESULTS
+                                </button>
+                            )}
+                        </>
+                    ) : (
+                        <>
+                            <div className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-6">Match Complete</div>
+                            <Trophy className="w-16 h-16 text-yellow-400 mx-auto mb-4 animate-bounce" />
+                            <h1 className="text-4xl font-black text-white mb-2">
+                                {matchWinner === null ? 'TIE GAME!' : (numPlayers === 1 ? 'FINAL SCORE' : `PLAYER ${matchWinner + 1} WINS!`)}
+                            </h1>
+                            
+                            <div className="flex gap-8 my-8 text-center">
+                                <div>
+                                    <div className="text-xs text-blue-400 font-bold uppercase mb-1">Player 1</div>
+                                    <div className="text-3xl font-mono font-bold">{playerScores[0].toLocaleString()}</div>
+                                </div>
+                                {numPlayers === 2 && (
+                                    <div>
+                                        <div className="text-xs text-rose-400 font-bold uppercase mb-1">Player 2</div>
+                                        <div className="text-3xl font-mono font-bold">{playerScores[1].toLocaleString()}</div>
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="mb-8">
+                                <a 
+                                    href="https://www.facebook.com/groups/1747360393316932" 
+                                    target="_blank" 
+                                    rel="noreferrer"
+                                    className="px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-full flex items-center justify-center gap-2 transition-colors mx-auto w-fit"
+                                >
+                                    <Facebook size={18} /> Join Community & Share
+                                </a>
+                            </div>
+
+                            <button onClick={() => setGameState('MENU')} className="px-8 py-3 bg-slate-800 text-white font-bold rounded-full hover:bg-slate-700 transition-colors flex items-center gap-2 mx-auto">
+                                <RefreshCw size={18} /> BACK TO MENU
+                            </button>
+                        </>
+                    )}
+                </div>
+            )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default App;
